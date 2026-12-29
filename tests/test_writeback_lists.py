@@ -494,6 +494,54 @@ source_done = [
 check("ticking it off in the aggregate completes the original",
       source_done == [ItemStatus.COMPLETED], str(source_done))
 
+print("\nA repeated title does not stop an account that has two lists here")
+# Everything in the collection is linked to this account twice, once per list.
+# Asking for "the" link raised as soon as a new item shared a title with an old
+# one, which is routine on a calendar, and the whole group stopped syncing.
+google.store[SOURCE_LIST]["g-again"] = CanonicalRecord(
+    uid="again", title="Added in the source list", kind=CollectionKind.TASKS
+)
+google.stamps[SOURCE_LIST]["g-again"] = dt.datetime.now(UTC)
+run = run_sync()
+check("THE SYNC COMPLETED WITHOUT ERRORS", run.errors == 0, f"{run.errors} error(s)")
+same_title = [r for r in local.store["mom"].values()
+              if r.title == "Added in the source list"]
+check("the second one is an item of its own", len(same_title) == 2,
+      f"{len(same_title)} item(s)")
+
+print("\nA deletion goes to the list that holds the copy, in this collection only")
+with session_scope() as s:
+    link = s.execute(
+        select(ItemLink).where(ItemLink.remote_id == "g-again")
+    ).scalar_one()
+    doomed = s.get(Item, link.item_id)
+    copy_id = s.execute(
+        select(ItemLink.remote_id)
+        .join(RemoteListRow, ItemLink.remote_list_id == RemoteListRow.id)
+        .where(ItemLink.item_id == doomed.id, RemoteListRow.remote_id == TARGET_LIST)
+    ).scalar_one()
+    doomed_id, doomed_uid = doomed.id, doomed.uid
+    # The same event held by another collection under the same UID. Given the
+    # lower row id, so that an unscoped lookup would find this one first.
+    other = SyncGroup(name="Other", kind=CollectionKind.TASKS, enabled=False)
+    s.add(other)
+    s.flush()
+    s.add(Item(id=-1, uid=doomed_uid, sync_group_id=other.id,
+               kind=CollectionKind.TASKS, title="Held elsewhere"))
+    s.commit()
+
+del google.store[SOURCE_LIST]["g-again"]
+google.writes = 0
+run = run_sync()
+check("it was not created again on the way out", google.writes == 0,
+      f"{google.writes} write(s)")
+check("the sync completed without errors", run.errors == 0, f"{run.errors} error(s)")
+check("the copy in the second list is gone", copy_id not in google.store[TARGET_LIST],
+      str(sorted(google.store[TARGET_LIST])))
+with session_scope() as s:
+    check("the deleted item is gone", s.get(Item, doomed_id) is None)
+    check("the other collection kept its own", s.get(Item, -1) is not None)
+
 if _failures:
     print(f"\n{len(_failures)} check(s) failed: {', '.join(_failures)}")
     sys.exit(1)

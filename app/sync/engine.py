@@ -1309,13 +1309,10 @@ class SyncEngine:
         for candidate in candidates:
             if (candidate.title or "").strip().casefold() != needle:
                 continue
-            already = self.session.execute(
-                select(ItemLink).where(
-                    ItemLink.item_id == candidate.id,
-                    ItemLink.account_id == part.account.id,
-                )
-            ).scalar_one_or_none()
-            if already is None:
+            # Any number of links rules a candidate out. An item has several in
+            # one account whenever that account has two lists in the collection,
+            # so asking for "the" link here failed the whole group.
+            if not self._links_for_account(candidate.id, part.account.id):
                 matches.append(candidate)
 
         if len(matches) == 1:
@@ -1439,6 +1436,20 @@ class SyncEngine:
         # parent is actually there, so pushing in storage order would leave
         # children flat until some later pass happened to correct them.
         items = _parents_first(items)
+
+        # Deleted somewhere during this pass's merge, and removed everywhere
+        # below. The service that reported it no longer has a link, so without
+        # this the item would be created there afresh only to be deleted again
+        # moments later -- on a shared calendar, in front of everyone on it.
+        doomed = set(
+            self.session.execute(
+                select(Tombstone.uid).where(
+                    Tombstone.sync_group_id == group.id,
+                    Tombstone.propagated.is_(False),
+                )
+            ).scalars()
+        )
+        items = [item for item in items if item.uid not in doomed]
 
         for index, item in enumerate(items, start=1):
             record = self._item_to_record(item)
@@ -1709,7 +1720,11 @@ class SyncEngine:
 
         for tombstone in tombstones:
             item = self.session.execute(
-                select(Item).where(Item.uid == tombstone.uid)
+                # Scoped to the collection: the same event can be held by two of
+                # them under one UID, and only this one's copy was deleted.
+                select(Item).where(
+                    Item.uid == tombstone.uid, Item.sync_group_id == group.id
+                )
             ).scalars().first()
             if item is None:
                 tombstone.propagated = True
@@ -1723,8 +1738,17 @@ class SyncEngine:
                 .all()
             )
             for link in links:
+                # By list as well as account, or a copy in an account's second
+                # list is deleted from its first, where it does not exist, and
+                # left behind in the one that has it. Links from before lists
+                # could differ name no list, and can only mean the account's.
                 part = next(
-                    (p for p in writable if p.account.id == link.account_id), None
+                    (
+                        p for p in writable
+                        if p.account.id == link.account_id
+                        and link.remote_list_id in (None, p.remote_list.id)
+                    ),
+                    None,
                 )
                 if part is None:
                     continue
